@@ -295,15 +295,17 @@ class CredentialBox:
         self._email: str | None = None
         self._password: str | None = None
         self._otp: str | None = None
+        self._provider: str = "auto"
 
-    def put(self, email: str, password: str) -> None:
+    def put(self, email: str, password: str, provider: str = "auto") -> None:
         with self._lock:
-            self._email, self._password = email, password
+            self._email, self._password, self._provider = email, password, provider
 
-    def take(self) -> tuple[str | None, str | None]:
+    def take(self) -> tuple[str | None, str | None, str]:
         with self._lock:
-            pair = (self._email, self._password)
+            pair = (self._email, self._password, self._provider)
             self._email = self._password = None
+            self._provider = "auto"
             return pair
 
     def has_credentials(self) -> bool:
@@ -323,6 +325,7 @@ class CredentialBox:
     def clear(self) -> None:
         with self._lock:
             self._email = self._password = self._otp = None
+            self._provider = "auto"
 
 
 def _still_on_signin(page) -> bool:
@@ -385,13 +388,108 @@ def _classify_signin_outcome(page) -> str:
         return "ok"
 
 
+def _has_google_button(page) -> bool:
+    for selector in ('button:has-text("Google")', 'a:has-text("Google")', '[aria-label*="Google" i]'):
+        try:
+            element = page.query_selector(selector)
+            if element and element.is_visible():
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _google_next(page, element_id: str) -> None:
+    for selector in (f"#{element_id}", f"#{element_id} button", 'button:has-text("Next")'):
+        try:
+            page.click(selector, timeout=4000)
+            return
+        except Exception:  # noqa: BLE001
+            continue
+    raise RuntimeError("Google 'Next' button not found")
+
+
+def attempt_google_login(page, email: str, password: str, creds: CredentialBox, notify) -> str:
+    """Drive the 'Continue with Google' path (a Google account, not a Builder ID).
+
+    Google may answer with a verification challenge instead of letting the
+    session through. That is expected from a datacenter IP; we prompt the user to
+    approve it on their phone (the browser simply waits) or send /otp.
+    """
+    if not _has_google_button(page):
+        return "no 'Continue with Google' button on the page"
+    try:
+        page.click('button:has-text("Google")', timeout=6000)
+    except Exception:  # noqa: BLE001
+        return "could not click 'Continue with Google'"
+    log.info("google step: clicked Continue with Google")
+    page.wait_for_timeout(4000)
+
+    try:
+        page.wait_for_selector('input[type="email"]', timeout=30000, state="visible")
+    except Exception:  # noqa: BLE001
+        return "Google sign-in form did not appear"
+
+    log.info("google step: email")
+    page.fill('input[type="email"]', email)
+    _google_next(page, "identifierNext")
+    page.wait_for_timeout(4000)
+
+    if _find_visible(page, ['input[type="password"]']):
+        log.info("google step: password")
+        page.fill('input[type="password"]', password)
+        _google_next(page, "passwordNext")
+        page.wait_for_timeout(5000)
+    else:
+        outcome = _classify_signin_outcome(page)
+        if outcome != "ok":
+            return _OUTCOME_MESSAGES.get(outcome, outcome)
+
+    deadline = time.monotonic() + 150
+    prompted = False
+    while time.monotonic() < deadline:
+        if "accounts.google.com" not in (page.url or "").lower():
+            log.info("google step: left Google for %s", page.url)
+            return "ok"
+
+        text = page_text(page).lower()
+        if any(p in text for p in ("wrong password", "couldn't find your google account",
+                                   "enter a valid email", "try again")):
+            return "Google rejected the email or password"
+
+        code = creds.take_otp()
+        if code:
+            for selector in ('input[type="tel"]', 'input[name="tot"]', 'input[type="text"]'):
+                try:
+                    page.fill(selector, code)
+                    _google_next(page, "idvPreregisteredPhoneNext")
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            continue
+
+        if not prompted and any(p in text for p in (
+                "verify it's you", "2-step", "tap yes", "check your phone",
+                "enter the code", "verify your identity", "check your google")):
+            notify("📱 Google wants verification.\nApprove the prompt on your phone, "
+                   "or reply <code>/otp 123456</code>")
+            prompted = True
+        page.wait_for_timeout(5000)
+
+    return "Google sign-in timed out"
+
+
 def attempt_login(page, creds: CredentialBox, notify) -> str:
-    """Fill the AWS sign-in form. Returns a short status; never logs secrets."""
-    email, password = creds.take()
+    """Sign in. Returns a short status; never logs or returns secrets."""
+    email, password, provider = creds.take()
     if not email or password is None:
         return "no credentials"
 
     try:
+        if provider in ("google", "gmail"):
+            notify("🔐 Trying Google sign-in…")
+            return attempt_google_login(page, email, password, creds, notify)
+
         email_sel = _find_visible(page, ['input[type="email"]', 'input[name="email"]',
                                          'input[autocomplete="username"]'])
         if email_sel is None:
@@ -406,6 +504,9 @@ def attempt_login(page, creds: CredentialBox, notify) -> str:
         outcome = _classify_signin_outcome(page)
         if outcome != "ok":
             log.info("sign-in outcome after email: %s", outcome)
+            if outcome == "no_account" and _has_google_button(page):
+                notify("↪️ No AWS email account — trying Google sign-in instead.")
+                return attempt_google_login(page, email, password, creds, notify)
             return _OUTCOME_MESSAGES.get(outcome, outcome)
 
         password_sel = _find_visible(page, ['input[type="password"]'])
@@ -422,7 +523,7 @@ def attempt_login(page, creds: CredentialBox, notify) -> str:
             _click_submit(page)
             page.wait_for_timeout(3000)
         else:
-            log.info("login step: no password field (maybe already authenticated)")
+            log.info("login step: no password field")
 
         deadline = time.monotonic() + 90
         prompted = False
@@ -430,6 +531,11 @@ def attempt_login(page, creds: CredentialBox, notify) -> str:
             if not _still_on_signin(page):
                 log.info("login step: redirected away from sign-in")
                 return "ok"
+
+            if _find_visible(page, ['input[type="password"]']) is None:
+                text = page_text(page).lower()
+                if any(p in text for p in ("incorrect", "wrong password", "try again")):
+                    return "AWS rejected the password"
 
             otp_sel = _find_visible(page, [
                 'input[autocomplete="one-time-code"]',
@@ -450,7 +556,9 @@ def attempt_login(page, creds: CredentialBox, notify) -> str:
                     prompted = True
             page.wait_for_timeout(5000)
 
-        return "timed out — still on the sign-in page"
+        excerpt = " ".join(page_text(page).split())[:160]
+        log.info("sign-in stuck on page: %r", excerpt)
+        return f"timed out — page says: {excerpt}" if excerpt else "timed out — still on the sign-in page"
     except Exception as exc:  # noqa: BLE001
         log.warning("attempt_login failed: %s", exc)
         return f"failed ({exc.__class__.__name__})"
@@ -612,16 +720,22 @@ def mode_serve(cfg: AppConfig) -> int:
     creds = CredentialBox()
 
     def do_login(ctx) -> str:
-        if len(ctx.args) >= 2:
-            email = ctx.args[0]
-            password = " ".join(ctx.args[1:])
+        args = list(ctx.args)
+        provider = "auto"
+        if args and args[0].lower() in ("google", "gmail", "amazon", "apple", "github"):
+            provider = args.pop(0).lower()
+
+        if len(args) >= 2:
+            email = args[0]
+            password = " ".join(args[1:])
             ctx.delete_source()  # remove the password from chat history
-            creds.put(email, password)
+            creds.put(email, password, provider)
             force_login.set()
             wake.set()
+            label = "Google" if provider in ("google", "gmail") else "AWS"
             return (
-                "🔐 Got it — signing in now, and I deleted your message.\n"
-                "If AWS asks for a one-time code I'll prompt you."
+                f"🔐 Signing in via {label} now — your message is deleted.\n"
+                "If a one-time code is needed I'll prompt you."
             )
 
         force_login.set()
@@ -630,7 +744,8 @@ def mode_serve(cfg: AppConfig) -> int:
         return (
             "🔐 <b>Opening the sign-in browser.</b>\n\n"
             f"Open on your phone:\n{esc(link)}\n\n"
-            "Or send <code>/login email password</code> and I'll sign in for you."
+            "Or send <code>/login email password</code> (AWS account) or "
+            "<code>/login google email password</code> (Google account)."
         )
 
     def do_otp(ctx) -> str:
@@ -654,7 +769,8 @@ def mode_serve(cfg: AppConfig) -> int:
         return (
             "<b>Commands</b>\n"
             "/login — open the sign-in browser\n"
-            "/login email password — sign in for me (message deleted)\n"
+            "/login email password — sign in via AWS (message deleted)\n"
+            "/login google email password — sign in via Google (message deleted)\n"
             "/otp 123456 — supply a one-time code\n"
             "/status — what the monitor is doing\n"
             "/help — this list"
