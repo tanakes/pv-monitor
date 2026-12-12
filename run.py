@@ -169,6 +169,14 @@ def log_probe(page) -> None:
         text = page_text(page)
         log.info("page title=%r url=%s", page.title(), page.url)
         log.info("page text sample: %r", text[:300])
+        try:
+            count = page.eval_on_selector_all(
+                "input, button",
+                "els => els.filter(e => e.offsetWidth || e.offsetHeight).length",
+            )
+            log.info("visible inputs/buttons: %s", count)
+        except Exception:  # noqa: BLE001
+            pass
         if "does not meet our security requirements" in text.lower():
             log.error(
                 "AKAMAI BLOCK: this host's IP is rejected by Pearson VUE. "
@@ -295,11 +303,13 @@ def wait_for_login(cfg: AppConfig, timeout_seconds: int = LOGIN_WAIT_SECONDS) ->
             log.warning("could not open start URL: %s", exc)
             return False
 
-        probed = False
+        probed_at = 0.0
         while time.monotonic() < deadline:
-            if not probed:
+            # Re-log the page every minute so the Render log shows what the
+            # phone is actually looking at, not just the first frame.
+            if time.monotonic() - probed_at >= 60:
                 log_probe(page)
-                probed = True
+                probed_at = time.monotonic()
             if looks_logged_in(page):
                 resume_url = page.url
                 write_json(session_file(cfg), {"resume_url": resume_url, "saved_at": now_iso()})
@@ -388,11 +398,18 @@ def start_keepalive() -> None:
 
 
 def vnc_url() -> str:
-    """The noVNC link to hand out, tuned for a phone screen."""
+    """The noVNC link to hand out, tuned for a phone screen.
+
+    ``compression``/``quality`` trade image fidelity for far less data on the
+    wire, which matters a lot on a mobile connection to a weak instance.
+    """
     base = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
     if not base:
         return ""
-    return f"{base}/vnc_lite.html?resize=scale&autoconnect=1"
+    return (
+        f"{base}/vnc_lite.html"
+        "?resize=scale&autoconnect=1&compression=9&quality=5"
+    )
 
 
 def mode_serve(cfg: AppConfig) -> int:

@@ -16,7 +16,7 @@ Xvfb "${DISPLAY}" -screen 0 "${SCREEN}" -nolisten tcp -nolisten unix &
 sleep 1
 
 echo "[entrypoint] starting x11vnc on port ${VNC_PORT}"
-x11vnc -display "${DISPLAY}" -forever -shared -nopw -noxdamage \
+x11vnc -display "${DISPLAY}" -forever -shared -nopw -noxdamage -threads \
        -rfbport "${VNC_PORT}" -quiet &
 sleep 1
 
