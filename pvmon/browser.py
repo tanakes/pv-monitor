@@ -57,9 +57,25 @@ def _proxy() -> dict | None:
     return {"server": proxy_url} if proxy_url else None
 
 
+def _viewport() -> dict:
+    """Viewport size, overridable with PV_VIEWPORT=WxH.
+
+    A smaller viewport over VNC means far less data on the wire, which is the
+    single biggest lever on noVNC smoothness.
+    """
+    raw = os.environ.get("PV_VIEWPORT", "").strip().lower()
+    if "x" in raw:
+        try:
+            width, height = raw.split("x", 1)
+            return {"width": int(width), "height": int(height)}
+        except ValueError:
+            pass
+    return {"width": 1366, "height": 900}
+
+
 def _context_kwargs() -> dict:
     return {
-        "viewport": {"width": 1366, "height": 900},
+        "viewport": _viewport(),
         "user_agent": USER_AGENT,
         "locale": "en-US",
         "timezone_id": "Asia/Almaty",

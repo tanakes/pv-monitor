@@ -30,18 +30,41 @@ This documents what is actually deployed and how to operate it.
 
 AWS exam scheduling is behind **AWS SSO** — Pearson VUE's own sign-in refuses
 with *"you must sign in through Amazon Web Services website"*. So the login has
-to go through AWS.
+to go through AWS. There are two ways; the second avoids noVNC lag entirely.
 
-1. Open `https://pv-monitor-free-probe.onrender.com/vnc.html`.
+### Option A — one-off login through noVNC (already running)
+
+1. Open **`https://pv-monitor-free-probe.onrender.com/vnc_lite.html`**
+   (use `vnc_lite.html`, not `vnc.html` — the lite client is far smoother).
 2. The service has already opened `https://cp.certmetrics.com/amazon`, which
    redirects to the AWS sign-in page. Sign in with your AWS account.
-3. From the certification portal choose CLF-C02 → **schedule at a test centre** →
-   Almaty, and get to the seat-availability view.
-4. Leave it there. The monitor notices the scheduling page, saves the session to
-   Redis, and starts polling. A "monitoring active" Telegram message confirms it.
+3. Navigate to CLF-C02 → schedule at a test centre → Almaty → seat availability.
+4. Leave it there. The monitor saves the session to Redis and starts polling.
 
-No shell is required. If the session expires the monitor reopens the login page
-and Telegrams you — just repeat steps 1–3.
+### Option B — log in locally, upload the session (recommended)
+
+No VNC at all: log in on your own machine where everything is fast, then hand the
+session to Render over TLS.
+
+1. In `pv-monitor/.env` on your PC, add the Key Value **external** URL:
+   ```
+   PV_REDIS_URL=rediss://red-dcedosl9el5s73adb6ug:aM1o7fLPmfnVnxksX3RlaFGh6P65IPjb@frankfurt-keyvalue.render.com:6379
+   ```
+2. Log in locally:
+   ```powershell
+   python run.py bootstrap     # Chrome opens; log in, reach availability, press Enter
+   ```
+3. Upload it:
+   ```powershell
+   python run.py upload-session
+   ```
+4. Within a minute Render pulls it and starts polling. You'll get the
+   "monitoring active" Telegram message.
+
+**Caveat:** the session may be tied to the IP that created it. If Render starts
+reporting "session expired", the AWS-side cookies didn't transfer — fall back to
+Option A.
+
 
 ## Findings from building this (evidence, not guesses)
 

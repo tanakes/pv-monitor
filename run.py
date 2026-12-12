@@ -11,6 +11,7 @@ bootstrap     Open a headed browser for a manual login, press Enter when done.
 once          Run a single check and notify on new slots.
 dump          Single check; saves every JSON payload + the DOM for parser tuning.
 test-telegram Send a test message to confirm bot credentials.
+upload-session Push a locally-created session to Render's Key Value store.
 """
 
 from __future__ import annotations
@@ -486,6 +487,11 @@ def mode_bootstrap(cfg: AppConfig) -> int:
         resume_url = page.url
         write_json(session_file(cfg), {"resume_url": resume_url, "saved_at": now_iso()})
         needs_login_file(cfg).unlink(missing_ok=True)
+        # Always export cookies too, so the session can be moved to Render.
+        try:
+            context.storage_state(path=str(state_file(cfg)))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not save storage_state: %s", exc)
         dump_artifacts(cfg, page, recorder)
 
     sync_up(cfg)
@@ -528,6 +534,24 @@ def mode_once(cfg: AppConfig) -> int:
     return 0
 
 
+def mode_upload_session(cfg: AppConfig) -> int:
+    """Push a locally-created session to the Render Key Value instance.
+
+    Lets you log in on your own machine (fast, no VNC) and hand the session to
+    the deployed service, instead of fighting noVNC lag over a datacenter link.
+    """
+    if not remote_state.enabled():
+        print("Set PV_REDIS_URL (the Key Value 'external' URL) in .env first.")
+        return 1
+    if not session_file(cfg).exists():
+        print("No local session yet - run `python run.py bootstrap` first.")
+        return 1
+    remote_state.push(cfg)
+    log.info("uploaded session.json + storage_state.json to Redis")
+    print("Uploaded. The Render service picks it up within a minute.")
+    return 0
+
+
 def mode_test_telegram(cfg: AppConfig) -> int:
     if not cfg.telegram_token or not cfg.telegram_chat_id:
         print("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env first.")
@@ -552,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Pearson VUE CLF-C02 seat monitor")
     parser.add_argument(
         "mode",
-        choices=["serve", "watch", "bootstrap", "once", "dump", "test-telegram"],
+        choices=["serve", "watch", "bootstrap", "once", "dump", "test-telegram", "upload-session"],
         help="what to do",
     )
     parser.add_argument("--config", type=Path, default=None, help="path to config.json")
@@ -572,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
         "once": mode_once,
         "dump": mode_dump,
         "test-telegram": mode_test_telegram,
+        "upload-session": mode_upload_session,
     }
     return modes[args.mode](cfg)
 
