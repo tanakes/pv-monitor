@@ -1,13 +1,18 @@
 """Telegram command channel.
 
-Lets you drive the monitor from your phone instead of needing shell access:
+Lets you drive the monitor from your phone instead of needing shell or VNC:
 
-    /login   open the sign-in browser now and reply with the noVNC link
-    /status  report what the monitor is doing
-    /help    list the commands
+    /login                      open the sign-in browser, reply with the noVNC link
+    /login <email> <password>   sign in for me (message is deleted immediately)
+    /otp <code>                 supply a one-time code if AWS asks for one
+    /status                     what the monitor is doing
+    /help                       the command list
 
-Only the configured chat id may issue commands; anything else is ignored and
-logged.
+Only the configured chat id may issue commands.
+
+Credential handling: the message carrying the password is deleted as soon as it
+is read, and the password is never logged. It lives only in memory, only for the
+duration of the sign-in attempt.
 """
 
 from __future__ import annotations
@@ -24,12 +29,30 @@ log = logging.getLogger(__name__)
 _API = "https://api.telegram.org/bot{token}/{method}"
 
 
+class CommandContext:
+    """What a handler is given: parsed args plus the message it came from."""
+
+    def __init__(self, bot: "TelegramCommands", chat_id: str, message_id: int | None, args: list[str]):
+        self.bot = bot
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self.args = args
+
+    def delete_source(self) -> None:
+        """Remove the triggering message (used for anything carrying a secret)."""
+        if self.message_id:
+            self.bot.delete_message(self.chat_id, self.message_id)
+
+
+Handler = Callable[[CommandContext], str]
+
+
 class TelegramCommands:
     def __init__(
         self,
         token: str,
         chat_id: str,
-        handlers: dict[str, Callable[[], str]],
+        handlers: dict[str, Handler],
         poll_timeout: int = 25,
     ):
         self.token = (token or "").strip()
@@ -43,7 +66,7 @@ class TelegramCommands:
             log.warning("telegram commands disabled: token or chat id missing")
             return
         threading.Thread(target=self._loop, name="telegram-commands", daemon=True).start()
-        log.info("telegram commands: /login, /status, /help are live")
+        log.info("telegram commands: /login, /otp, /status, /help are live")
 
     # ------------------------------------------------------------------ #
 
@@ -56,8 +79,14 @@ class TelegramCommands:
         resp.raise_for_status()
         return resp.json()
 
+    def delete_message(self, chat_id: str, message_id: int) -> None:
+        try:
+            self._call("deleteMessage", chat_id=chat_id, message_id=message_id)
+            log.info("deleted message %s (contained credentials)", message_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not delete message %s: %s", message_id, exc)
+
     def _loop(self) -> None:
-        # getUpdates and webhooks are mutually exclusive.
         try:
             self._call("deleteWebhook", drop_pending_updates=False)
         except Exception as exc:  # noqa: BLE001
@@ -90,19 +119,24 @@ class TelegramCommands:
         text = (message.get("text") or "").strip()
         if not text.startswith("/"):
             return
-        if str(chat.get("id")) != self.chat_id:
+        chat_id = str(chat.get("id"))
+        if chat_id != self.chat_id:
             log.warning("ignoring command from unauthorised chat %s", chat.get("id"))
             return
 
-        command = text.split()[0].split("@")[0].lower()
+        parts = text.split()
+        command = parts[0].split("@")[0].lower()
+        ctx = CommandContext(self, chat_id, message.get("message_id"), parts[1:])
+
         handler = self.handlers.get(command)
         if handler is None:
             self._reply("Unknown command. Send /help.")
             return
 
-        log.info("telegram command: %s", command)
+        # Note: never log the args - they may contain the password.
+        log.info("telegram command: %s (%d arg(s))", command, len(ctx.args))
         try:
-            self._reply(handler())
+            self._reply(handler(ctx))
         except Exception as exc:  # noqa: BLE001
             log.exception("command %s failed", command)
             self._reply(f"Command failed: {exc}")
@@ -118,3 +152,7 @@ class TelegramCommands:
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("telegram reply failed: %s", exc)
+
+    # Convenience for handlers that need to push an update later.
+    def send(self, text: str) -> None:
+        self._reply(text)

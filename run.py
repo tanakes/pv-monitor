@@ -285,39 +285,193 @@ def run_check(cfg: AppConfig, *, dump: bool = False, wait_extra_ms: int = 3000) 
         return in_window, True
 
 
-def wait_for_login(cfg: AppConfig, timeout_seconds: int = LOGIN_WAIT_SECONDS) -> bool:
-    """Open Pearson VUE and wait for a human to log in through the virtual display.
+class CredentialBox:
+    """Thread-safe hand-off of credentials from the Telegram thread to the
+    browser thread. Playwright objects may only be touched from one thread, so
+    the command thread deposits here and the loop thread consumes."""
 
-    This is what replaces the interactive ``bootstrap`` on Render, where there is
-    no shell: the container just opens the browser and watches until the login
-    wall disappears.
-    """
-    log.info("no session - opening Pearson VUE, waiting for login (use the noVNC page)")
-    deadline = time.monotonic() + timeout_seconds
-    with browser_context(**browser_kwargs(cfg)) as context:
-        page = first_page(context)
-        page.set_default_timeout(cfg.monitor.page_timeout_ms)
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._email: str | None = None
+        self._password: str | None = None
+        self._otp: str | None = None
+
+    def put(self, email: str, password: str) -> None:
+        with self._lock:
+            self._email, self._password = email, password
+
+    def take(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            pair = (self._email, self._password)
+            self._email = self._password = None
+            return pair
+
+    def has_credentials(self) -> bool:
+        with self._lock:
+            return bool(self._email)
+
+    def put_otp(self, code: str) -> None:
+        with self._lock:
+            self._otp = code
+
+    def take_otp(self) -> str | None:
+        with self._lock:
+            code = self._otp
+            self._otp = None
+            return code
+
+    def clear(self) -> None:
+        with self._lock:
+            self._email = self._password = self._otp = None
+
+
+def _still_on_signin(page) -> bool:
+    try:
+        if "skillbuilder.aws" in (page.url or "").lower():
+            return True
+        text = page_text(page).lower()
+        return "sign in or create account" in text or "email address" in text
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _find_visible(page, selectors: list[str]) -> str | None:
+    for selector in selectors:
         try:
-            page.goto(cfg.start_url, wait_until="domcontentloaded", timeout=cfg.monitor.page_timeout_ms)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("could not open start URL: %s", exc)
-            return False
+            element = page.query_selector(selector)
+            if element and element.is_visible():
+                return selector
+        except Exception:  # noqa: BLE001
+            continue
+    return None
 
-        probed_at = 0.0
+
+def _click_submit(page) -> None:
+    for selector in ('button:has-text("Continue")', "button[type=submit]", "input[type=submit]"):
+        try:
+            page.click(selector, timeout=5000)
+            return
+        except Exception:  # noqa: BLE001
+            continue
+    raise RuntimeError("no submit button found")
+
+
+def attempt_login(page, creds: CredentialBox, notify) -> str:
+    """Fill the AWS sign-in form. Returns a short status; never logs secrets."""
+    email, password = creds.take()
+    if not email or password is None:
+        return "no credentials"
+
+    try:
+        email_sel = _find_visible(page, ['input[type="email"]', 'input[name="email"]',
+                                         'input[autocomplete="username"]'])
+        if email_sel is None:
+            page.wait_for_selector('input[type="email"]', timeout=30000, state="visible")
+            email_sel = 'input[type="email"]'
+
+        log.info("login step: email")
+        page.fill(email_sel, email)
+        _click_submit(page)
+        page.wait_for_timeout(3000)
+
+        password_sel = _find_visible(page, ['input[type="password"]'])
+        if password_sel is None:
+            try:
+                page.wait_for_selector('input[type="password"]', timeout=20000, state="visible")
+                password_sel = 'input[type="password"]'
+            except Exception:  # noqa: BLE001
+                password_sel = None
+
+        if password_sel:
+            log.info("login step: password")
+            page.fill(password_sel, password)
+            _click_submit(page)
+            page.wait_for_timeout(3000)
+        else:
+            log.info("login step: no password field (maybe already authenticated)")
+
+        deadline = time.monotonic() + 90
+        prompted = False
         while time.monotonic() < deadline:
-            # Re-log the page every minute so the Render log shows what the
-            # phone is actually looking at, not just the first frame.
-            if time.monotonic() - probed_at >= 60:
-                log_probe(page)
-                probed_at = time.monotonic()
-            if looks_logged_in(page):
-                resume_url = page.url
-                write_json(session_file(cfg), {"resume_url": resume_url, "saved_at": now_iso()})
-                needs_login_file(cfg).unlink(missing_ok=True)
-                sync_up(cfg)
-                log.info("login detected - resume URL: %s", resume_url)
-                return True
-            page.wait_for_timeout(10000)
+            if not _still_on_signin(page):
+                log.info("login step: redirected away from sign-in")
+                return "ok"
+
+            otp_sel = _find_visible(page, [
+                'input[autocomplete="one-time-code"]',
+                'input[name*="otp" i]',
+                'input[inputmode="numeric"]',
+                'input[name*="code" i]',
+            ])
+            if otp_sel:
+                code = creds.take_otp()
+                if code:
+                    log.info("login step: otp submitted")
+                    page.fill(otp_sel, code)
+                    _click_submit(page)
+                    page.wait_for_timeout(3000)
+                    continue
+                if not prompted:
+                    notify("🔑 AWS wants a one-time code.\nReply <code>/otp 123456</code>")
+                    prompted = True
+            page.wait_for_timeout(5000)
+
+        return "timed out waiting for AWS"
+    except Exception as exc:  # noqa: BLE001
+        log.warning("attempt_login failed: %s", exc)
+        return f"failed ({exc.__class__.__name__})"
+    finally:
+        creds.clear()
+
+
+def wait_for_login(
+    cfg: AppConfig,
+    timeout_seconds: int = LOGIN_WAIT_SECONDS,
+    creds: CredentialBox | None = None,
+) -> bool:
+    """Open the sign-in page and wait until a session exists.
+
+    A session can arrive two ways: a human signing in through noVNC, or
+    credentials deposited by ``/login`` being filled in automatically.
+    """
+    log.info("opening sign-in; waiting for login (noVNC or /login credentials)")
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        with browser_context(**browser_kwargs(cfg)) as context:
+            page = first_page(context)
+            page.set_default_timeout(cfg.monitor.page_timeout_ms)
+            try:
+                page.goto(cfg.start_url, wait_until="domcontentloaded", timeout=cfg.monitor.page_timeout_ms)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not open start URL: %s", exc)
+                return False
+
+            probed_at = 0.0
+            while time.monotonic() < deadline:
+                if looks_logged_in(page):
+                    resume_url = page.url
+                    write_json(session_file(cfg), {"resume_url": resume_url, "saved_at": now_iso()})
+                    needs_login_file(cfg).unlink(missing_ok=True)
+                    sync_up(cfg)
+                    log.info("login detected - resume URL: %s", resume_url)
+                    return True
+
+                if creds is not None and creds.has_credentials():
+                    log.info("credentials received via telegram")
+                    notify_plain(cfg, "🔐 Signing in with the credentials you sent…")
+                    status = attempt_login(page, creds, lambda text: notify_plain(cfg, text))
+                    log.info("sign-in result: %s", status)
+                    if status != "ok":
+                        notify_plain(cfg, f"⚠️ Sign-in: {esc(status)}")
+                    continue
+
+                if time.monotonic() - probed_at >= 60:
+                    log_probe(page)
+                    probed_at = time.monotonic()
+                page.wait_for_timeout(10000)
+    finally:
+        if creds is not None:
+            creds.clear()
     log.warning("login wait timed out after %ds", timeout_seconds)
     return False
 
@@ -421,19 +575,38 @@ def mode_serve(cfg: AppConfig) -> int:
     force_login = threading.Event()
     wake = threading.Event()
 
-    def do_login() -> str:
+    creds = CredentialBox()
+
+    def do_login(ctx) -> str:
+        if len(ctx.args) >= 2:
+            email = ctx.args[0]
+            password = " ".join(ctx.args[1:])
+            ctx.delete_source()  # remove the password from chat history
+            creds.put(email, password)
+            force_login.set()
+            wake.set()
+            return (
+                "🔐 Got it — signing in now, and I deleted your message.\n"
+                "If AWS asks for a one-time code I'll prompt you."
+            )
+
         force_login.set()
         wake.set()
         link = vnc_url() or "(no public URL configured)"
         return (
-            "🔐 <b>Opening the sign-in browser now.</b>\n\n"
-            f"Open this on your phone:\n{esc(link)}\n\n"
-            "Sign in through AWS, then go to CLF-C02 → schedule at a test "
-            "centre → Almaty. The monitor takes over by itself — no need to "
-            "tell me."
+            "🔐 <b>Opening the sign-in browser.</b>\n\n"
+            f"Open on your phone:\n{esc(link)}\n\n"
+            "Or send <code>/login email password</code> and I'll sign in for you."
         )
 
-    def do_status() -> str:
+    def do_otp(ctx) -> str:
+        if not ctx.args:
+            return "Usage: <code>/otp 123456</code>"
+        ctx.delete_source()
+        creds.put_otp(ctx.args[0].strip())
+        return "🔑 Code received (message deleted). Submitting…"
+
+    def do_status(ctx) -> str:
         return (
             f"<b>{esc(cfg.exam_label)}</b>\n"
             f"session: <b>{esc(status['session'])}</b>\n"
@@ -443,10 +616,12 @@ def mode_serve(cfg: AppConfig) -> int:
             f"window: {esc(cfg.date_from)} → {esc(cfg.date_to)}"
         )
 
-    def do_help() -> str:
+    def do_help(ctx) -> str:
         return (
             "<b>Commands</b>\n"
             "/login — open the sign-in browser\n"
+            "/login email password — sign in for me (message deleted)\n"
+            "/otp 123456 — supply a one-time code\n"
             "/status — what the monitor is doing\n"
             "/help — this list"
         )
@@ -454,7 +629,13 @@ def mode_serve(cfg: AppConfig) -> int:
     TelegramCommands(
         cfg.telegram_token,
         cfg.telegram_chat_id,
-        {"/login": do_login, "/status": do_status, "/help": do_help, "/start": do_help},
+        {
+            "/login": do_login,
+            "/otp": do_otp,
+            "/status": do_status,
+            "/help": do_help,
+            "/start": do_help,
+        },
     ).start()
 
     interval = max(120, cfg.monitor.interval_seconds)
@@ -469,13 +650,13 @@ def mode_serve(cfg: AppConfig) -> int:
             if force_login.is_set():
                 force_login.clear()
                 status["session"] = "logging in"
-                wait_for_login(cfg)
+                wait_for_login(cfg, creds=creds)
                 continue
 
             sync_down(cfg)
             if login_required(cfg):
                 status["session"] = "not logged in"
-                wait_for_login(cfg)
+                wait_for_login(cfg, creds=creds)
                 continue
 
             slots, alive = run_check(cfg)

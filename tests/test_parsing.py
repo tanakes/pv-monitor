@@ -122,28 +122,46 @@ def test_telegram_command_dispatch() -> None:
     from pvmon.commands import TelegramCommands
 
     replies: list[str] = []
-    bot = TelegramCommands(
-        "dummy-token",
-        "111",
-        {"/login": lambda: "opened", "/status": lambda: "status-ok"},
-    )
-    bot._reply = lambda text: replies.append(text)  # capture instead of sending
+    deleted: list[int] = []
+    seen_args: list[list[str]] = []
 
-    bot._handle({"update_id": 1, "message": {"chat": {"id": 111}, "text": "/login"}})
-    check("dispatch /login", replies[-1], "opened")
+    def login(ctx):
+        seen_args.append(list(ctx.args))
+        if ctx.args:
+            ctx.delete_source()  # credential-bearing: must be deleted
+        return "signing in"
 
-    bot._handle({"update_id": 2, "message": {"chat": {"id": 111}, "text": "/status@zecheysdubot"}})
+    def status_cmd(ctx):
+        return "status-ok"
+
+    bot = TelegramCommands("dummy-token", "111", {"/login": login, "/status": status_cmd})
+    bot._reply = lambda text: replies.append(text)
+    bot.delete_message = lambda chat_id, message_id: deleted.append(message_id)
+
+    bot._handle({"update_id": 1, "message": {"message_id": 10, "chat": {"id": 111}, "text": "/login"}})
+    check("dispatch /login", replies[-1], "signing in")
+    check("no delete when no credentials", deleted, [])
+
+    bot._handle({"update_id": 2, "message": {"message_id": 11, "chat": {"id": 111},
+                                            "text": "/login me@example.com hunter2"}})
+    check("credentials parsed", seen_args[-1], ["me@example.com", "hunter2"])
+    check("credential message deleted", deleted, [11])
+    check("password never echoed back", "hunter2" in replies[-1], False)
+
+    before = len(replies)
+    bot._handle({"update_id": 3, "message": {"message_id": 12, "chat": {"id": 111},
+                                            "text": "/status@zecheysdubot"}})
     check("dispatch /status with @bot suffix", replies[-1], "status-ok")
 
     before = len(replies)
-    bot._handle({"update_id": 3, "message": {"chat": {"id": 999}, "text": "/login"}})
+    bot._handle({"update_id": 4, "message": {"message_id": 13, "chat": {"id": 999}, "text": "/login"}})
     check("ignores unauthorised chat", len(replies), before)
 
     before = len(replies)
-    bot._handle({"update_id": 4, "message": {"chat": {"id": 111}, "text": "hello"}})
+    bot._handle({"update_id": 5, "message": {"message_id": 14, "chat": {"id": 111}, "text": "hello"}})
     check("ignores non-commands", len(replies), before)
 
-    bot._handle({"update_id": 5, "message": {"chat": {"id": 111}, "text": "/nope"}})
+    bot._handle({"update_id": 6, "message": {"message_id": 15, "chat": {"id": 111}, "text": "/nope"}})
     check("unknown command replies", "Unknown" in replies[-1], True)
 
 

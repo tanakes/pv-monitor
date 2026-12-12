@@ -32,21 +32,28 @@ The bot is the remote control — no shell, no laptop needed:
 
 | Send | What happens |
 | --- | --- |
-| `/login` | The service opens the AWS sign-in browser and replies with the noVNC link. |
+| `/login <email> <password>` | Signs in for you. **Your message is deleted immediately.** |
+| `/otp 123456` | Supplies a one-time code if AWS asks for one (message deleted). |
+| `/login` | Just opens the AWS sign-in browser and replies with the noVNC link. |
 | `/status` | Session state, store backend, last check, slots found. |
 | `/help` | The command list. |
 
-So the whole loop from a phone is: **tap `/login` → tap the link in the reply →
-sign in through AWS → done.** The monitor notices the login, saves the session,
-and starts polling. Only your chat id may issue commands; anything else is
-ignored and logged.
+So the whole loop from a phone is: **send `/login email password` → answer `/otp`
+if asked → done.** No VNC typing, native phone keyboard, no lag.
 
-The link the bot sends is `/vnc_lite.html?resize=scale&autoconnect=1` — the lite
-client, scaled to fit a phone screen. For typing, tap the on-screen keyboard
-button in the noVNC toolbar; a Bluetooth or on-screen keyboard makes it easier.
+After signing in you still need to reach the availability view once (CertMetrics →
+schedule → test centre → Almaty); you can do that with a few VNC taps, but the
+password part — the slow bit — is handled for you.
 
-A `/login` always wins: it overrides a stored (possibly dead) session and forces
-the browser open rather than waiting for the next poll.
+### What happens to your password
+
+- The Telegram message is **deleted as soon as it is read** (both the credential
+  and OTP messages).
+- It is **never logged** and **never stored** — it lives only in memory for the
+  duration of the sign-in attempt, then is cleared.
+- It does still transit **Telegram's servers** and your own Render service. If
+  that trade-off is not acceptable, use Option B (login on a computer, upload the
+  session) instead — the service then never sees a password at all.
 
 ## Logging in
 
