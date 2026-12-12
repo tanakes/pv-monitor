@@ -393,8 +393,8 @@ def mode_serve(cfg: AppConfig) -> int:
     interval = max(120, cfg.monitor.interval_seconds)
     jitter = max(0, cfg.monitor.jitter_seconds)
     greeted = False
-    log.info("serve loop started (every ~%ds, state=%s)",
-             interval, "redis" if remote_state.enabled() else "disk")
+    log.info("serve loop started (every ~%ds, session-store=%s)",
+             interval, remote_state.backend())
 
     while True:
         try:
