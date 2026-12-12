@@ -3,31 +3,29 @@
 
 Modes
 -----
-bootstrap     Open a headed browser so you can log in once and reach the seat
-              availability page. Saves the page URL + dumps what was rendered.
-dump          Run a single check and save every JSON payload + the DOM, so the
-              parser can be tuned against real data.
-once          Run a single check, print findings, and notify on new slots.
-watch         Loop forever, checking on an interval (+ jitter) and notifying.
-test-telegram Send a test message to confirm your bot credentials.
-
-Typical first run:
-    python run.py test-telegram
-    python run.py bootstrap
-    python run.py dump
-    python run.py watch
+serve         Unattended (Render). Opens the browser when a login is needed,
+              waits for you via noVNC, polls, notifies, and pings itself so the
+              free instance does not spin down.
+watch         Poll loop without the login-wait / keepalive (local use).
+bootstrap     Open a headed browser for a manual login, press Enter when done.
+once          Run a single check and notify on new slots.
+dump          Single check; saves every JSON payload + the DOM for parser tuning.
+test-telegram Send a test message to confirm bot credentials.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import random
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pvmon import remote_state
 from pvmon.availability import (
     NetworkRecorder,
     Slot,
@@ -46,15 +44,17 @@ SESSION_DEAD_MARKERS = (
     "session has been inactivated",
     "your session has expired",
     "please close your browser and start over",
-    "your browser does not meet our security requirements",
+    "does not meet our security requirements",
 )
 
-LOGIN_WALL_MARKERS = (
-    "username",
-    "password",
-    "sign in",
-    "log in",
-)
+LOGIN_WALL_MARKERS = ("username", "password", "sign in", "log in")
+
+# Present on the scheduling pages, absent on the login / block pages. Used to
+# decide that a human has finished logging in.
+LOGGED_IN_MARKERS = ("test center", "test centre", "clf-c02", "cloud practitioner")
+
+KEEPALIVE_INTERVAL_SECONDS = 300
+LOGIN_WAIT_SECONDS = 3600
 
 
 # --------------------------------------------------------------------------- #
@@ -76,10 +76,11 @@ def setup_logging(verbose: bool = False) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
+    logging.getLogger("websockets").setLevel(logging.WARNING)
 
 
 # --------------------------------------------------------------------------- #
-# Small helpers
+# Paths / state
 # --------------------------------------------------------------------------- #
 
 
@@ -91,23 +92,50 @@ def session_file(cfg: AppConfig) -> Path:
     return cfg.state_dir / "session.json"
 
 
+def state_file(cfg: AppConfig) -> Path:
+    return cfg.state_dir / "storage_state.json"
+
+
 def needs_login_file(cfg: AppConfig) -> Path:
     return cfg.state_dir / "NEEDS_LOGIN"
 
 
-def login_required(cfg: AppConfig) -> bool:
-    """True when there is no usable logged-in session yet.
+def browser_kwargs(cfg: AppConfig) -> dict:
+    """Args for :func:`browser_context`, choosing the persistence strategy."""
+    return {
+        "profile_dir": cfg.profile_dir,
+        "headless": cfg.monitor.headless,
+        "state_path": state_file(cfg) if remote_state.enabled() else None,
+    }
 
-    While this is true ``watch`` idles *without* launching a browser, which frees
-    the Chromium profile lock so ``bootstrap`` can grab it for the login.
-    """
+
+def login_required(cfg: AppConfig) -> bool:
+    """True when there is no usable session. While true we do not want to hold
+    a Chromium profile lock, so the login can always be performed."""
     if needs_login_file(cfg).exists():
         return True
     return not session_file(cfg).exists()
 
 
-def load_resume_url(cfg: AppConfig) -> str:
-    return read_json(session_file(cfg), {}).get("resume_url") or cfg.start_url
+def sync_down(cfg: AppConfig) -> None:
+    if remote_state.pull(cfg):
+        needs_login_file(cfg).unlink(missing_ok=True)
+
+
+def sync_up(cfg: AppConfig) -> None:
+    remote_state.push(cfg)
+
+
+def mark_needs_login(cfg: AppConfig) -> None:
+    try:
+        needs_login_file(cfg).touch()
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Page helpers
+# --------------------------------------------------------------------------- #
 
 
 def page_text(page) -> str:
@@ -121,14 +149,35 @@ def session_looks_dead(text: str) -> bool:
     haystack = (text or "").lower()
     if any(marker in haystack for marker in SESSION_DEAD_MARKERS):
         return True
-    # A login wall means we lost the authenticated session.
     login_signals = sum(1 for marker in LOGIN_WALL_MARKERS if marker in haystack)
     return login_signals >= 2 and len(haystack) < 4000
 
 
+def looks_logged_in(page) -> bool:
+    text = page_text(page)
+    if session_looks_dead(text):
+        return False
+    haystack = text.lower()
+    return any(marker in haystack for marker in LOGGED_IN_MARKERS)
+
+
+def log_probe(page) -> None:
+    """Log what Pearson VUE actually served - the key diagnostic."""
+    try:
+        text = page_text(page)
+        log.info("page title=%r url=%s", page.title(), page.url)
+        log.info("page text sample: %r", text[:300])
+        if "does not meet our security requirements" in text.lower():
+            log.error(
+                "AKAMAI BLOCK: this host's IP is rejected by Pearson VUE. "
+                "Set PV_PROXY_URL to a residential proxy to work around it."
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.debug("probe failed: %s", exc)
+
+
 def apply_step(page, step) -> None:
     action = step.action.lower()
-    log.debug("replay step: %s %s %s", action, step.target, step.value)
     if action == "goto":
         page.goto(step.target, wait_until="domcontentloaded", timeout=step.timeout_ms)
     elif action == "click":
@@ -168,15 +217,15 @@ def dump_artifacts(cfg: AppConfig, page, recorder) -> None:
 
 
 def run_check(cfg: AppConfig, *, dump: bool = False, wait_extra_ms: int = 3000) -> tuple[list[Slot], bool]:
-    """Open the saved availability page, parse slots.
+    """Open the saved availability page and parse slots.
 
     Returns ``(in_window_slots, session_alive)``.
     """
     cfg.ensure_dirs()
-    resume_url = load_resume_url(cfg)
+    resume_url = read_json(session_file(cfg), {}).get("resume_url") or cfg.start_url
     log.info("opening %s", resume_url)
 
-    with browser_context(cfg.profile_dir, headless=cfg.monitor.headless) as context:
+    with browser_context(**browser_kwargs(cfg)) as context:
         page = first_page(context)
         page.set_default_timeout(cfg.monitor.page_timeout_ms)
         recorder = NetworkRecorder(page)
@@ -192,7 +241,6 @@ def run_check(cfg: AppConfig, *, dump: bool = False, wait_extra_ms: int = 3000) 
                 log.warning("ready probe never appeared: %s", cfg.selectors.ready_probe)
 
         page.wait_for_timeout(wait_extra_ms)
-        # Give a slow SPA a chance to fire its availability XHR.
         try:
             page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:  # noqa: BLE001
@@ -206,10 +254,8 @@ def run_check(cfg: AppConfig, *, dump: bool = False, wait_extra_ms: int = 3000) 
 
         if not alive:
             log.warning("session looks dead / login wall detected")
-            try:
-                needs_login_file(cfg).touch()
-            except OSError:
-                pass
+            log_probe(page)
+            mark_needs_login(cfg)
             return [], False
 
         slots = collect_slots(page, recorder, cfg)
@@ -222,6 +268,41 @@ def run_check(cfg: AppConfig, *, dump: bool = False, wait_extra_ms: int = 3000) 
             cfg.date_to,
         )
         return in_window, True
+
+
+def wait_for_login(cfg: AppConfig, timeout_seconds: int = LOGIN_WAIT_SECONDS) -> bool:
+    """Open Pearson VUE and wait for a human to log in through the virtual display.
+
+    This is what replaces the interactive ``bootstrap`` on Render, where there is
+    no shell: the container just opens the browser and watches until the login
+    wall disappears.
+    """
+    log.info("no session - opening Pearson VUE, waiting for login (use the noVNC page)")
+    deadline = time.monotonic() + timeout_seconds
+    with browser_context(**browser_kwargs(cfg)) as context:
+        page = first_page(context)
+        page.set_default_timeout(cfg.monitor.page_timeout_ms)
+        try:
+            page.goto(cfg.start_url, wait_until="domcontentloaded", timeout=cfg.monitor.page_timeout_ms)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not open start URL: %s", exc)
+            return False
+
+        probed = False
+        while time.monotonic() < deadline:
+            if not probed:
+                log_probe(page)
+                probed = True
+            if looks_logged_in(page):
+                resume_url = page.url
+                write_json(session_file(cfg), {"resume_url": resume_url, "saved_at": now_iso()})
+                needs_login_file(cfg).unlink(missing_ok=True)
+                sync_up(cfg)
+                log.info("login detected - resume URL: %s", resume_url)
+                return True
+            page.wait_for_timeout(10000)
+    log.warning("login wait timed out after %ds", timeout_seconds)
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -269,13 +350,110 @@ def notify_plain(cfg: AppConfig, message: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Keepalive
+# --------------------------------------------------------------------------- #
+
+
+def start_keepalive() -> None:
+    """Ping our own public URL so the free instance is not spun down for idleness."""
+    base = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    if not base:
+        return
+    target = base.rstrip("/") + "/vnc.html"
+
+    def loop() -> None:
+        import requests
+
+        while True:
+            time.sleep(KEEPALIVE_INTERVAL_SECONDS)
+            try:
+                requests.get(target, timeout=20)
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=loop, name="keepalive", daemon=True).start()
+    log.info("keepalive: pinging %s every %ds", target, KEEPALIVE_INTERVAL_SECONDS)
+
+
+# --------------------------------------------------------------------------- #
 # Modes
 # --------------------------------------------------------------------------- #
 
 
+def mode_serve(cfg: AppConfig) -> int:
+    """Unattended mode for Render: login-wait + polling + keepalive."""
+    cfg.ensure_dirs()
+    start_keepalive()
+    interval = max(120, cfg.monitor.interval_seconds)
+    jitter = max(0, cfg.monitor.jitter_seconds)
+    log.info("serve loop started (every ~%ds, state=%s)",
+             interval, "redis" if remote_state.enabled() else "disk")
+
+    while True:
+        try:
+            sync_down(cfg)
+            if login_required(cfg):
+                wait_for_login(cfg)
+                continue
+
+            slots, alive = run_check(cfg)
+            if not alive:
+                log.warning("session expired - reopening for login")
+                notify_plain(
+                    cfg,
+                    "⚠️ <b>Pearson VUE session expired.</b>\n"
+                    "The monitor is reopening the login page - connect to the "
+                    "service's <code>/vnc.html</code> page and sign in again.",
+                )
+            else:
+                notify_new_slots(cfg, slots)
+            sync_up(cfg)
+        except KeyboardInterrupt:
+            log.info("stopped by user")
+            return 0
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            log.exception("serve iteration failed: %s", exc)
+
+        delay = interval + random.randint(-jitter, jitter)
+        log.info("sleeping %ds", delay)
+        time.sleep(max(30, delay))
+
+
+def mode_watch(cfg: AppConfig) -> int:
+    """Local polling loop: idles (without a browser) until a session exists."""
+    interval = max(60, cfg.monitor.interval_seconds)
+    jitter = max(0, cfg.monitor.jitter_seconds)
+    log.info("watching %s, every ~%ds. Ctrl-C to stop.", cfg.exam_code, interval)
+    while True:
+        try:
+            sync_down(cfg)
+            if login_required(cfg):
+                log.warning("no session - run `python run.py bootstrap`, idling 60s")
+                time.sleep(60)
+                continue
+
+            slots, alive = run_check(cfg)
+            if not alive:
+                notify_plain(
+                    cfg,
+                    "⚠️ <b>Pearson VUE session expired.</b>\n"
+                    "Run <code>python run.py bootstrap</code> to log in again.",
+                )
+            else:
+                notify_new_slots(cfg, slots)
+            sync_up(cfg)
+        except KeyboardInterrupt:
+            log.info("stopped by user")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            log.exception("check failed: %s", exc)
+
+        time.sleep(max(30, interval + random.randint(-jitter, jitter)))
+
+
 def mode_bootstrap(cfg: AppConfig) -> int:
     cfg.ensure_dirs()
-    with browser_context(cfg.profile_dir, headless=False) as context:
+    with browser_context(**browser_kwargs(cfg)) as context:
         page = first_page(context)
         recorder = NetworkRecorder(page)
         log.info("opening start URL: %s", cfg.start_url)
@@ -286,11 +464,8 @@ def mode_bootstrap(cfg: AppConfig) -> int:
             "================================================================\n"
             " BOOTSTRAP\n"
             "----------------------------------------------------------------\n"
-            " A Chrome window is open at Pearson VUE.\n"
-            " 1. Log in with your Pearson VUE / AWS account.\n"
-            " 2. Navigate to the CLF-C02 seat-availability page for Almaty\n"
-            "    (proximity search -> pick a test centre -> Show appointments).\n"
-            " 3. Come back to THIS terminal and press Enter.\n"
+            " Log in with your Pearson VUE / AWS account and navigate to the\n"
+            " CLF-C02 seat-availability page for Almaty, then press Enter here.\n"
             "================================================================\n"
         )
         input("Press Enter once the seat-availability page is on screen... ")
@@ -298,14 +473,11 @@ def mode_bootstrap(cfg: AppConfig) -> int:
         resume_url = page.url
         write_json(session_file(cfg), {"resume_url": resume_url, "saved_at": now_iso()})
         needs_login_file(cfg).unlink(missing_ok=True)
-        try:
-            context.storage_state(path=str(cfg.state_dir / "storage_state.json"))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("could not save storage_state.json: %s", exc)
         dump_artifacts(cfg, page, recorder)
 
-        log.info("saved resume URL: %s", resume_url)
-        print(f"\nSaved. Resume URL:\n  {resume_url}\n")
+    sync_up(cfg)
+    log.info("saved resume URL: %s", resume_url)
+    print(f"\nSaved. Resume URL:\n  {resume_url}\n")
     return 0
 
 
@@ -313,10 +485,9 @@ def mode_dump(cfg: AppConfig) -> int:
     slots, alive = run_check(cfg, dump=True)
     print(f"\nsession alive: {alive}")
     if not slots:
-        print("No in-window slots parsed. Open debug/<timestamp>/ and inspect:")
+        print("No in-window slots parsed. Inspect debug/<timestamp>/:")
         print("  - network/*.json  -> the real availability payload")
         print("  - page.html/.png  -> the rendered DOM")
-        print("Then tune config.json (selectors) or tell me what you found.")
         return 0
     print(f"\n{len(slots)} slot(s) inside {cfg.date_from}..{cfg.date_to}:")
     for slot in sorted(slots, key=lambda s: (s.date, s.time)):
@@ -325,6 +496,7 @@ def mode_dump(cfg: AppConfig) -> int:
 
 
 def mode_once(cfg: AppConfig) -> int:
+    sync_down(cfg)
     slots, alive = run_check(cfg)
     if not alive:
         notify_plain(
@@ -339,48 +511,8 @@ def mode_once(cfg: AppConfig) -> int:
     for slot in sorted(slots, key=lambda s: (s.date, s.time)):
         print(f"  {slot.center_name:45s} {slot.date} {slot.time}")
     notify_new_slots(cfg, slots)
+    sync_up(cfg)
     return 0
-
-
-def mode_watch(cfg: AppConfig) -> int:
-    interval = max(60, cfg.monitor.interval_seconds)
-    jitter = max(0, cfg.monitor.jitter_seconds)
-    log.info(
-        "watching %s for %s, every ~%ds (+/-%ds). Ctrl-C to stop.",
-        cfg.exam_code,
-        ", ".join(c.id for c in cfg.centers),
-        interval,
-        jitter,
-    )
-    while True:
-        try:
-            if login_required(cfg):
-                log.warning(
-                    "no logged-in session yet - log in via bootstrap, idling 60s"
-                )
-                time.sleep(60)
-                continue
-
-            slots, alive = run_check(cfg)
-            if not alive:
-                log.warning("session expired - re-login needed; idling until bootstrap")
-                notify_plain(
-                    cfg,
-                    "⚠️ <b>Pearson VUE session expired.</b>\n"
-                    "Open the monitor's noVNC page and run "
-                    "<code>python run.py bootstrap</code> to log in again.",
-                )
-            else:
-                notify_new_slots(cfg, slots)
-        except KeyboardInterrupt:
-            log.info("stopped by user")
-            return 0
-        except Exception as exc:  # noqa: BLE001 - keep the loop alive
-            log.exception("check failed: %s", exc)
-
-        delay = interval + random.randint(-jitter, jitter)
-        log.info("sleeping %ds", delay)
-        time.sleep(max(30, delay))
 
 
 def mode_test_telegram(cfg: AppConfig) -> int:
@@ -407,7 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Pearson VUE CLF-C02 seat monitor")
     parser.add_argument(
         "mode",
-        choices=["bootstrap", "dump", "once", "watch", "test-telegram"],
+        choices=["serve", "watch", "bootstrap", "once", "dump", "test-telegram"],
         help="what to do",
     )
     parser.add_argument("--config", type=Path, default=None, help="path to config.json")
@@ -420,18 +552,15 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(args.verbose)
     cfg = AppConfig.load(args.config)
 
-    mode = args.mode
-    if mode == "bootstrap":
-        return mode_bootstrap(cfg)
-    if mode == "dump":
-        return mode_dump(cfg)
-    if mode == "once":
-        return mode_once(cfg)
-    if mode == "watch":
-        return mode_watch(cfg)
-    if mode == "test-telegram":
-        return mode_test_telegram(cfg)
-    return 1
+    modes = {
+        "serve": mode_serve,
+        "watch": mode_watch,
+        "bootstrap": mode_bootstrap,
+        "once": mode_once,
+        "dump": mode_dump,
+        "test-telegram": mode_test_telegram,
+    }
+    return modes[args.mode](cfg)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Boot sequence for the Render service:
-#   Xvfb  -> virtual display :99
-#   x11vnc-> VNC server on that display
-#   websockify --web -> serves noVNC on $PORT (Render's HTTP port) and proxies VNC
-#   run.py watch -> the actual monitor, in the background of this shell
+#   Xvfb       -> virtual display :99
+#   x11vnc     -> VNC server on that display
+#   websockify -> serves noVNC on $PORT (Render's HTTP port) and proxies VNC
+#   run.py serve -> the monitor: waits for login if needed, then polls
 set -euo pipefail
 
 export DISPLAY="${DISPLAY:-:99}"
@@ -21,12 +21,12 @@ x11vnc -display "${DISPLAY}" -forever -shared -nopw -noxdamage \
 sleep 1
 
 echo "[entrypoint] serving noVNC on 0.0.0.0:${PORT}"
-echo "[entrypoint] -> log in here:  https://<your-service>.onrender.com/vnc.html"
+echo "[entrypoint] -> open  https://<service>.onrender.com/vnc.html  to log in"
 websockify --web /usr/share/novnc "0.0.0.0:${PORT}" "localhost:${VNC_PORT}" &
 sleep 1
 
-echo "[entrypoint] starting monitor (idles until a session exists)"
-python run.py watch &
+echo "[entrypoint] starting monitor (serve mode)"
+python run.py serve &
 
 # Keep the container alive and forward signals to the web server.
 wait -n
