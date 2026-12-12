@@ -13,9 +13,10 @@ ENV PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive
 
 # Virtual display + VNC + noVNC web client.
+# libatomic1 is required by Playwright's bundled Node driver.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      xvfb x11vnc novnc websockify ca-certificates procps \
+      xvfb x11vnc novnc websockify ca-certificates procps libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
