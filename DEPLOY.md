@@ -26,6 +26,28 @@ This documents what is actually deployed and how to operate it.
 | Sleeps after ~15 min idle | A background thread pings the service's own `/vnc.html` every 5 minutes. |
 | No screen | Chromium runs against Xvfb; x11vnc + websockify expose it as noVNC. |
 
+## Driving it from your phone
+
+The bot is the remote control — no shell, no laptop needed:
+
+| Send | What happens |
+| --- | --- |
+| `/login` | The service opens the AWS sign-in browser and replies with the noVNC link. |
+| `/status` | Session state, store backend, last check, slots found. |
+| `/help` | The command list. |
+
+So the whole loop from a phone is: **tap `/login` → tap the link in the reply →
+sign in through AWS → done.** The monitor notices the login, saves the session,
+and starts polling. Only your chat id may issue commands; anything else is
+ignored and logged.
+
+The link the bot sends is `/vnc_lite.html?resize=scale&autoconnect=1` — the lite
+client, scaled to fit a phone screen. For typing, tap the on-screen keyboard
+button in the noVNC toolbar; a Bluetooth or on-screen keyboard makes it easier.
+
+A `/login` always wins: it overrides a stored (possibly dead) session and forces
+the browser open rather than waiting for the next poll.
+
 ## Logging in
 
 AWS exam scheduling is behind **AWS SSO** — Pearson VUE's own sign-in refuses

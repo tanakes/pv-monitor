@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from pvmon import remote_state
+from pvmon.commands import TelegramCommands
 from pvmon.availability import (
     NetworkRecorder,
     Slot,
@@ -386,10 +387,59 @@ def start_keepalive() -> None:
 # --------------------------------------------------------------------------- #
 
 
+def vnc_url() -> str:
+    """The noVNC link to hand out, tuned for a phone screen."""
+    base = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not base:
+        return ""
+    return f"{base}/vnc_lite.html?resize=scale&autoconnect=1"
+
+
 def mode_serve(cfg: AppConfig) -> int:
-    """Unattended mode for Render: login-wait + polling + keepalive."""
+    """Unattended mode for Render: telegram control + login-wait + polling."""
     cfg.ensure_dirs()
     start_keepalive()
+
+    status = {"session": "starting", "last_check": "-", "slots": 0}
+    force_login = threading.Event()
+    wake = threading.Event()
+
+    def do_login() -> str:
+        force_login.set()
+        wake.set()
+        link = vnc_url() or "(no public URL configured)"
+        return (
+            "🔐 <b>Opening the sign-in browser now.</b>\n\n"
+            f"Open this on your phone:\n{esc(link)}\n\n"
+            "Sign in through AWS, then go to CLF-C02 → schedule at a test "
+            "centre → Almaty. The monitor takes over by itself — no need to "
+            "tell me."
+        )
+
+    def do_status() -> str:
+        return (
+            f"<b>{esc(cfg.exam_label)}</b>\n"
+            f"session: <b>{esc(status['session'])}</b>\n"
+            f"session store: {esc(remote_state.backend())}\n"
+            f"last check: {esc(status['last_check'])}\n"
+            f"slots in window: <b>{status['slots']}</b>\n"
+            f"window: {esc(cfg.date_from)} → {esc(cfg.date_to)}"
+        )
+
+    def do_help() -> str:
+        return (
+            "<b>Commands</b>\n"
+            "/login — open the sign-in browser\n"
+            "/status — what the monitor is doing\n"
+            "/help — this list"
+        )
+
+    TelegramCommands(
+        cfg.telegram_token,
+        cfg.telegram_chat_id,
+        {"/login": do_login, "/status": do_status, "/help": do_help, "/start": do_help},
+    ).start()
+
     interval = max(120, cfg.monitor.interval_seconds)
     jitter = max(0, cfg.monitor.jitter_seconds)
     greeted = False
@@ -398,26 +448,38 @@ def mode_serve(cfg: AppConfig) -> int:
 
     while True:
         try:
+            # A /login from the phone always wins, even with a stored session.
+            if force_login.is_set():
+                force_login.clear()
+                status["session"] = "logging in"
+                wait_for_login(cfg)
+                continue
+
             sync_down(cfg)
             if login_required(cfg):
+                status["session"] = "not logged in"
                 wait_for_login(cfg)
                 continue
 
             slots, alive = run_check(cfg)
+            status["last_check"] = now_iso()
             if not alive:
+                status["session"] = "expired"
+                status["slots"] = 0
                 log.warning("session expired - reopening for login")
                 notify_plain(
                     cfg,
-                    "⚠️ <b>Pearson VUE session expired.</b>\n"
-                    "The monitor is reopening the login page - connect to the "
-                    "service's <code>/vnc.html</code> page and sign in again.",
+                    "⚠️ <b>Session expired.</b>\n"
+                    "Send <code>/login</code> and sign in again when convenient.",
                 )
             else:
+                status["session"] = "ok"
+                status["slots"] = len(slots)
                 if not greeted:
                     notify_plain(
                         cfg,
                         f"✅ <b>{esc(cfg.exam_label)}</b> monitor is live and "
-                        "logged in - watching Almaty test centres.",
+                        "logged in — watching Almaty test centres.",
                     )
                     greeted = True
                 notify_new_slots(cfg, slots)
@@ -428,9 +490,10 @@ def mode_serve(cfg: AppConfig) -> int:
         except Exception as exc:  # noqa: BLE001 - keep the loop alive
             log.exception("serve iteration failed: %s", exc)
 
-        delay = interval + random.randint(-jitter, jitter)
+        delay = max(30, interval + random.randint(-jitter, jitter))
         log.info("sleeping %ds", delay)
-        time.sleep(max(30, delay))
+        wake.wait(delay)
+        wake.clear()
 
 
 def mode_watch(cfg: AppConfig) -> int:
