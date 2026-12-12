@@ -1,0 +1,5 @@
+# Shell scripts must use LF even when committed from Windows, or the Linux
+# container's bash chokes on the carriage returns.
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf

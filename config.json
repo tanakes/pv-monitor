@@ -1,0 +1,88 @@
+{
+  "exam": {
+    "code": "CLF-C02",
+    "program": "AWS",
+    "label": "AWS Certified Cloud Practitioner (CLF-C02)"
+  },
+  "date_window": {
+    "from": "2026-12-12",
+    "to": "2026-12-26"
+  },
+  "test_centers": [
+    {
+      "id": "BAS",
+      "name": "BAS University",
+      "address": "Al-Farabi avenue 19/1, block 1B, 6 floor, Business center \"Nurlytau\"",
+      "city": "Almaty",
+      "postal_code": "050059",
+      "country": "Kazakhstan",
+      "distance_mi": 0.8
+    },
+    {
+      "id": "NOVENTIQ",
+      "name": "Noventiq Services LLP",
+      "address": "avenue Dostyk, 210, business center \"Koktem Grand\" 7th floor",
+      "city": "Almaty",
+      "postal_code": "050000",
+      "country": "Kazakhstan",
+      "distance_mi": 0.9
+    },
+    {
+      "id": "SYNERGY",
+      "name": "SynergyCom LLP",
+      "address": "84a, Gogol street",
+      "city": "Almaty",
+      "postal_code": "050000",
+      "country": "Kazakhstan",
+      "distance_mi": 1.6
+    },
+    {
+      "id": "KIT",
+      "name": "Telecommunication Edu Centre Kazinformtelecom",
+      "address": "Gogol str., 39, Office 509",
+      "city": "Almaty",
+      "postal_code": "050002",
+      "country": "Kazakhstan",
+      "distance_mi": 1.8
+    },
+    {
+      "id": "HTH",
+      "name": "High Tech for Human",
+      "address": "Baizakov st. 125/185, Office 312",
+      "city": "Almaty",
+      "postal_code": "050026",
+      "country": "Kazakhstan",
+      "distance_mi": 2.2
+    },
+    {
+      "id": "ASIASOFT",
+      "name": "Asia-Soft Ltd.",
+      "address": "61/1,2 Khodzhanov Str.",
+      "city": "Almaty",
+      "postal_code": "050060",
+      "country": "Kazakhstan",
+      "distance_mi": null
+    }
+  ],
+  "monitor": {
+    "interval_seconds": 900,
+    "jitter_seconds": 120,
+    "headless": false,
+    "page_timeout_ms": 60000
+  },
+  "start_url": "https://wsr.pearsonvue.com/testtaker/registration/SelectTestCenterProximitySearch/AWS",
+  "scheduling_url": "https://www.pearsonvue.com/us/en/aws.html",
+  "_selectors_comment": "Optional CSS selectors to make the DOM fallback parser stronger. Leave blank until the first `dump` run shows you what Pearson VUE renders.",
+  "selectors": {
+    "ready_probe": "",
+    "available_day": "",
+    "appointment_row": "",
+    "show_all_button": "",
+    "next_month_button": ""
+  },
+  "_replay_steps_comment": "Optional low-level UI replay run before each check, to re-drive the scheduling flow if the saved resume URL goes stale. Actions: goto | click | fill | press | wait_for | sleep.",
+  "replay_steps": [],
+  "profile_dir": "profile",
+  "state_dir": "state",
+  "debug_dir": "debug"
+}

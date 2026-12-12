@@ -1,0 +1,7 @@
+profile/
+state/
+debug/
+logs/
+.env
+__pycache__/
+*.pyc

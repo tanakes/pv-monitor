@@ -1,0 +1,41 @@
+# Render Blueprint for the Pearson VUE CLF-C02 monitor.
+#
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repo -> Apply.
+# The disk requires a paid instance type (Starter or above); the free tier
+# spins down on inactivity, which would stop the monitor.
+
+services:
+  - type: web
+    name: pv-monitor
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter                 # a persistent disk needs a paid instance
+    healthCheckPath: /vnc.html    # noVNC's client page (served by websockify)
+    autoDeploy: true
+    envVars:
+      - key: PV_HEADLESS
+        value: "0"
+      - key: PV_NO_SANDBOX
+        value: "1"
+      - key: PV_PROFILE_DIR
+        value: /data/profile
+      - key: PV_STATE_DIR
+        value: /data/state
+      - key: PV_DEBUG_DIR
+        value: /data/debug
+      - key: PV_INTERVAL_SECONDS
+        value: "900"
+      # Set these in the dashboard (marked "secret"); never commit them.
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      # Optional: a residential proxy URL, e.g. http://user:pass@host:port
+      # Strongly recommended - it is what keeps Akamai from blocking Render's
+      # data-centre IP range.
+      - key: PV_PROXY_URL
+        sync: false
+    disk:
+      name: pv-data
+      mountPath: /data
+      sizeGB: 1

@@ -1,0 +1,133 @@
+"""Dependency-free smoke tests for the parsing layer.
+
+Run directly:  python tests/test_parsing.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from pvmon.availability import (  # noqa: E402
+    NetworkRecorder,
+    Slot,
+    collect_slots,
+    parse_date_token,
+    parse_time_token,
+    slots_from_network,
+    slots_from_text,
+    within_window,
+)
+from pvmon.config import AppConfig, TestCenter  # noqa: E402
+
+CFG = AppConfig.load()
+CENTERS = CFG.centers
+
+
+def check(label: str, got, want) -> None:
+    status = "ok  " if got == want else "FAIL"
+    print(f"[{status}] {label}: got={got!r} want={want!r}")
+    if got != want:
+        raise SystemExit(1)
+
+
+def test_dates() -> None:
+    check("iso date", parse_date_token("2026-12-17").isoformat(), "2026-12-17")
+    check("long date", parse_date_token("Wednesday, December 17, 2026").isoformat(), "2026-12-17")
+    check("abbr date", parse_date_token("Dec 5, 2026").isoformat(), "2026-12-05")
+    check("day-first", parse_date_token("17 Dec 2026").isoformat(), "2026-12-17")
+    check("us numeric", parse_date_token("12/17/2026").isoformat(), "2026-12-17")
+    check("no date", parse_date_token("no date here"), None)
+
+
+def test_times() -> None:
+    check("24h", parse_time_token("09:30"), "09:30")
+    check("pm", parse_time_token("2:00 PM"), "14:00")
+    check("noon", parse_time_token("12:00 PM"), "12:00")
+    check("midnight", parse_time_token("12:00 AM"), "00:00")
+    check("late", parse_time_token("23:45"), "23:45")
+    check("no time", parse_time_token("nothing"), None)
+
+
+def test_network_scan() -> None:
+    payload = [
+        {
+            "testCenter": "BAS University",
+            "appointments": [
+                {"startDate": "2026-12-17", "startTime": "09:00"},
+                {"startDate": "2026-12-18", "startTime": "14:30"},
+            ],
+        }
+    ]
+    record = NetworkRecorder.__new__(NetworkRecorder)
+    record.records = []
+    from pvmon.availability import JsonRecord
+
+    record.records = [JsonRecord(url="https://x/availability", status=200, body=payload)]
+    slots = slots_from_network(record.records, CENTERS)
+    keys = sorted(s.key for s in slots)
+    check("network keys", keys, ["BAS|2026-12-17|09:00", "BAS|2026-12-18|14:30"])
+    check("network center", slots[0].center_name, "BAS University")
+
+
+def test_text_scan() -> None:
+    text = (
+        "Noventiq Services LLP\n"
+        "Wednesday, December 17, 2026\n"
+        "09:00\n"
+        "11:00\n"
+        "13:30\n"
+    )
+    slots = slots_from_text(text, CENTERS)
+    check(
+        "text keys",
+        sorted(s.key for s in slots),
+        ["NOVENTIQ|2026-12-17|09:00", "NOVENTIQ|2026-12-17|11:00", "NOVENTIQ|2026-12-17|13:30"],
+    )
+
+
+def test_window() -> None:
+    inside = Slot("BAS", "BAS University", "", "2026-12-20", "09:00")
+    outside = Slot("BAS", "BAS University", "", "2027-01-05", "09:00")
+    check("inside window", within_window(inside, CFG), True)
+    check("outside window", within_window(outside, CFG), False)
+
+
+def test_center_matching() -> None:
+    matches = [c.id for c in CENTERS if c.matches("High Tech for Human")]
+    check("center by name", matches, ["HTH"])
+    postal = [c.id for c in CENTERS if c.matches("somewhere in 050060, Kazakhstan")]
+    check("center by postal", postal, ["ASIASOFT"])
+
+
+def test_env_overrides() -> None:
+    import os
+
+    os.environ["PV_HEADLESS"] = "1"
+    os.environ["PV_STATE_DIR"] = "/data/state"
+    os.environ["PV_INTERVAL_SECONDS"] = "123"
+    try:
+        cfg = AppConfig.load()
+        check("env headless", cfg.monitor.headless, True)
+        check("env interval", cfg.monitor.interval_seconds, 123)
+        check("env state dir", str(cfg.state_dir).replace("\\", "/"), "/data/state")
+    finally:
+        for key in ("PV_HEADLESS", "PV_STATE_DIR", "PV_INTERVAL_SECONDS"):
+            os.environ.pop(key, None)
+
+
+def main() -> None:
+    test_dates()
+    test_times()
+    test_network_scan()
+    test_text_scan()
+    test_window()
+    test_center_matching()
+    test_env_overrides()
+    print("\nall parsing tests passed")
+
+
+if __name__ == "__main__":
+    main()
