@@ -267,6 +267,11 @@ def run_check(cfg: AppConfig, *, dump: bool = False, wait_extra_ms: int = 3000) 
             cfg.date_from,
             cfg.date_to,
         )
+        if in_window:
+            log.info("slots: %s", sorted(slot.key for slot in in_window)[:15])
+        else:
+            # Free tier has no shell, so the Render log is the debug channel.
+            log.info("no in-window slots; page sample: %r", text[:500])
         return in_window, True
 
 
@@ -386,6 +391,7 @@ def mode_serve(cfg: AppConfig) -> int:
     start_keepalive()
     interval = max(120, cfg.monitor.interval_seconds)
     jitter = max(0, cfg.monitor.jitter_seconds)
+    greeted = False
     log.info("serve loop started (every ~%ds, state=%s)",
              interval, "redis" if remote_state.enabled() else "disk")
 
@@ -406,6 +412,13 @@ def mode_serve(cfg: AppConfig) -> int:
                     "service's <code>/vnc.html</code> page and sign in again.",
                 )
             else:
+                if not greeted:
+                    notify_plain(
+                        cfg,
+                        f"✅ <b>{esc(cfg.exam_label)}</b> monitor is live and "
+                        "logged in - watching Almaty test centres.",
+                    )
+                    greeted = True
                 notify_new_slots(cfg, slots)
             sync_up(cfg)
         except KeyboardInterrupt:

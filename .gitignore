@@ -2,6 +2,7 @@ profile/
 state/
 debug/
 logs/
+probe_dump/
 .env
 __pycache__/
 *.pyc

@@ -1,109 +1,106 @@
-# Deploying to Render (24/7)
+# Deployment — Render (free tier)
 
-Render *can* host this, but it needs a browser it can show you, a disk that
-survives restarts, and — ideally — a residential proxy. This file walks through
-all three.
+This documents what is actually deployed and how to operate it.
 
-**Cost:** a paid instance (~$7/mo, Starter) **plus** a 1 GB persistent disk
-(~$0.25/mo). The free tier spins down after inactivity and cannot mount a disk,
-so it will not work.
+## What exists now
 
-**Residual risk:** Render's servers use data-centre IPs, which Akamai (Pearson
-VUE's bot wall) is suspicious of. A **residential proxy** is the mitigation and
-is strongly recommended. Without one, expect intermittent challenge pages.
+| Thing | Value |
+| --- | --- |
+| GitHub repo | `github.com/tanakes/pv-monitor` (public — see note below) |
+| Render service | `pv-monitor` — web service, Docker, **free** plan, region **frankfurt** |
+| Service URL | `https://pv-monitor-free-probe.onrender.com` |
+| noVNC (login) | `https://pv-monitor-free-probe.onrender.com/vnc.html` |
+| Render Key Value | `pv-state-kv` (free, frankfurt) — stores the logged-in session |
+| Env vars set | `PV_HEADLESS=0`, `PV_NO_SANDBOX=1`, `PV_INTERVAL_SECONDS=900`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `PV_REDIS_URL` |
 
-> Note: your monitoring window is 2026-12-12 → 2026-12-26 — about two weeks. If
-> your PC can stay on, running it locally is free and dodges the IP problem
-> entirely. Render is the choice when that is not possible.
+> The repo is **public** because Render cannot fetch private repos unless its
+> GitHub App is connected to your account (an OAuth step that cannot be done via
+> the API). The repo contains no secrets — `.env` is git-ignored.
 
----
+## Why the free tier needs special handling
 
-## 1. Push the code to a repo
+| Free-tier limitation | How the code handles it |
+| --- | --- |
+| No persistent disk | The session is stored in the Key Value instance instead (`pvmon/remote_state.py`). Only `storage_state.json` (small) is kept. |
+| No Shell access | `run.py serve` opens the browser itself and watches until you log in — no shell command needed. |
+| Sleeps after ~15 min idle | A background thread pings the service's own `/vnc.html` every 5 minutes. |
+| No screen | Chromium runs against Xvfb; x11vnc + websockify expose it as noVNC. |
 
-Render deploys from Git. Create a **private** GitHub repo and push the
-`pv-monitor` folder:
+## Logging in
+
+AWS exam scheduling is behind **AWS SSO** — Pearson VUE's own sign-in refuses
+with *"you must sign in through Amazon Web Services website"*. So the login has
+to go through AWS.
+
+1. Open `https://pv-monitor-free-probe.onrender.com/vnc.html`.
+2. The service has already opened `https://cp.certmetrics.com/amazon`, which
+   redirects to the AWS sign-in page. Sign in with your AWS account.
+3. From the certification portal choose CLF-C02 → **schedule at a test centre** →
+   Almaty, and get to the seat-availability view.
+4. Leave it there. The monitor notices the scheduling page, saves the session to
+   Redis, and starts polling. A "monitoring active" Telegram message confirms it.
+
+No shell is required. If the session expires the monitor reopens the login page
+and Telegrams you — just repeat steps 1–3.
+
+## Findings from building this (evidence, not guesses)
+
+Verified against the live site:
+
+| Question | Answer |
+| --- | --- |
+| Does Render's IP get blocked by Akamai? | **No.** The deployed browser loaded Pearson VUE normally. |
+| Does the public "Find a test center" need login? | **No.** `wsr.pearsonvue.com/testtaker/find/testcenter/AWS` returns all six Almaty centres. |
+| Does it show appointment times? | **No.** It is a directory only — no Next/Continue, no availability. |
+| Where do appointments come from? | The **authenticated** AWS → Pearson VUE scheduling flow. |
+
+The six Almaty centres confirmed in Pearson VUE's catalogue (with their IDs):
+BAS University `57663`, Noventiq `72076`, SynergyCom `81793`,
+Kazinformtelecom `54952`, High Tech for Human `49554`.
+
+> Pearson VUE is also advertising maintenance: Sat 12 Dec 20:00 CST – Sun 13 Dec
+> 01:00 CST, during which scheduling may be unavailable.
+
+
+## Watching it work
+
+- **Telegram** — new slots, session-expiry warnings, and a one-time
+  "monitoring active" confirmation.
+- **Render dashboard → Logs** — the parser's view of the page. Look for
+  `parsed N candidate slot(s)` and `slots: [...]`.
+
+## The one risk I cannot remove
+
+Render's servers use **data-centre IPs**, which Akamai (Pearson VUE's bot wall)
+is suspicious of. If the logs show:
+
+```
+AKAMAI BLOCK: this host's IP is rejected by Pearson VUE
+```
+
+then the only real fix is a **residential proxy** — set `PV_PROXY_URL` in the
+service's environment, e.g. `http://user:pass@host:port`, and redeploy.
+
+## Other caveats
+
+- **Free Key Value has persistence off** (`persistenceMode: off`). It is
+  in-memory, so a Redis restart loses the session and you re-login. Fine for a
+  two-week monitoring window, not for forever.
+- **Cold starts** take ~30–60 s on the free plan.
+- **Free tier has no disk**, so nothing else survives a restart — by design.
+
+## Changing things
+
+Edit `config.json` (date window, centres, interval) and push:
 
 ```powershell
-cd pv-monitor
-git init
-git add .
-git commit -m "Pearson VUE CLF-C02 monitor"
-git branch -M main
-git remote add origin https://github.com/<you>/pv-monitor.git
-git push -u origin main
+git add -A
+git commit -m "tune config"
+git push
 ```
 
-`.env`, `profile/`, `state/` and `debug/` are git-ignored — no secrets get pushed.
+Render redeploys automatically (`autoDeployTrigger: commit`).
 
-## 2. Create the service
+## Cost
 
-1. Render dashboard → **New** → **Blueprint**.
-2. Pick the repo. Render reads `render.yaml`.
-3. Click **Apply**. First build takes a few minutes (Chromium download).
-
-## 3. Set the secrets
-
-In the service → **Environment**, fill in the `sync: false` values:
-
-| Key | Value |
-| --- | --- |
-| `TELEGRAM_BOT_TOKEN` | from @BotFather |
-| `TELEGRAM_CHAT_ID` | from `getUpdates` (see README) |
-| `PV_PROXY_URL` | *optional but recommended*, e.g. `http://user:pass@host:port` |
-
-Save → Render redeploys.
-
-## 4. Log in through noVNC
-
-Your service URL looks like `https://pv-monitor-xxxx.onrender.com`. Open:
-
-```
-https://pv-monitor-xxxx.onrender.com/vnc.html
-```
-
-You now see the virtual display. Log in to Pearson VUE **inside that page**:
-
-1. Render dashboard → your service → **Shell** tab.
-2. Run:
-   ```bash
-   python run.py bootstrap
-   ```
-3. A Chrome window appears in the noVNC page. Log in, navigate to the CLF-C02
-   seat-availability page for Almaty, then press Enter back in the Shell.
-
-That writes `state/session.json` on the persistent disk, and the already-running
-`watch` loop picks it up within a minute.
-
-## 5. Confirm it works
-
-In the Shell:
-
-```bash
-python run.py test-telegram   # you should get a message
-python run.py once            # one real check
-python run.py dump            # saves payloads to /data/debug/<stamp>/
-```
-
-`dump` is the important one: it captures the real availability JSON. `cat` it
-from the Shell, or download via the noVNC/disk, and the parser can be pinned to
-exact field names.
-
-## 6. When the session expires
-
-You'll get a Telegram message. Open `vnc.html`, run `python run.py bootstrap`
-again, log in, press Enter. The disk keeps everything else. The monitor idles in
-the meantime and does not hold the browser profile lock, so the re-login always
-works.
-
----
-
-## Troubleshooting
-
-| Symptom | Cause / fix |
-| --- | --- |
-| `vnc.html` → connection refused | Websockify not up. Check service logs; the health check path is `/vnc.html`. |
-| Page shows "browser does not meet security requirements" | Akamai flagged the data-centre IP. Add `PV_PROXY_URL` (residential). |
-| Deploy fails: "disk not allowed" | Instance plan is free. Switch to Starter+. |
-| `Target page, context closed` at login | Two processes used the same profile. `watch` idles when `NEEDS_LOGIN` is set, so just re-run `bootstrap`. |
-| Login page loops | Widen the VNC window; Pearson VUE's layout needs ~1366x900. |
-| No Telegram messages | Re-run `python run.py test-telegram` and read the error. |
+Free. The service and the Key Value instance are both on Render's free plan.

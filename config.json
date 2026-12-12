@@ -70,8 +70,10 @@
     "headless": false,
     "page_timeout_ms": 60000
   },
-  "start_url": "https://wsr.pearsonvue.com/testtaker/registration/SelectTestCenterProximitySearch/AWS",
+  "_login_note": "AWS exam scheduling is behind AWS SSO: certmetrics redirects to sign in via the AWS website. Pearson VUE's public 'Find a test center' tool needs no login but shows NO appointment times, so an authenticated session is required for availability.",
+  "start_url": "https://cp.certmetrics.com/amazon",
   "scheduling_url": "https://www.pearsonvue.com/us/en/aws.html",
+  "find_test_center_url": "https://wsr.pearsonvue.com/testtaker/find/testcenter/AWS?locale=en_US",
   "_selectors_comment": "Optional CSS selectors to make the DOM fallback parser stronger. Leave blank until the first `dump` run shows you what Pearson VUE renders.",
   "selectors": {
     "ready_probe": "",
