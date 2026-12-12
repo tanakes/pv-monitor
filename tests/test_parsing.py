@@ -165,6 +165,32 @@ def test_telegram_command_dispatch() -> None:
     check("unknown command replies", "Unknown" in replies[-1], True)
 
 
+def test_signin_outcome_classification() -> None:
+    from run import _classify_signin_outcome
+
+    class FakePage:
+        def __init__(self, url: str, text: str = ""):
+            self.url = url
+            self._text = text
+
+        def inner_text(self, _selector: str) -> str:
+            return self._text
+
+    check("google handoff",
+          _classify_signin_outcome(FakePage("https://accounts.google.com/o/oauth2/v2/auth")), "google")
+    check("amazon handoff",
+          _classify_signin_outcome(FakePage("https://www.amazon.com/ap/signin")), "amazon")
+    check("unknown account",
+          _classify_signin_outcome(FakePage("https://login.us-east-1.auth.skillbuilder.aws/login",
+                                            "We couldn't find an account")), "no_account")
+    check("bad password",
+          _classify_signin_outcome(FakePage("https://login.us-east-1.auth.skillbuilder.aws/login",
+                                            "Your password is incorrect")), "bad_password")
+    check("normal password step",
+          _classify_signin_outcome(FakePage("https://login.us-east-1.auth.skillbuilder.aws/login",
+                                            "Enter your password")), "ok")
+
+
 def main() -> None:
     test_dates()
     test_times()
@@ -174,6 +200,7 @@ def main() -> None:
     test_center_matching()
     test_env_overrides()
     test_telegram_command_dispatch()
+    test_signin_outcome_classification()
     print("\nall parsing tests passed")
 
 

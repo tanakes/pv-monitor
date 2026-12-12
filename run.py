@@ -356,6 +356,35 @@ def _click_submit(page) -> None:
     raise RuntimeError("no submit button found")
 
 
+_OUTCOME_MESSAGES = {
+    "no_account": "AWS can't find that email — you probably sign in with Google/Amazon instead",
+    "bad_password": "AWS rejected the password",
+    "google": "AWS handed off to Google sign-in — email+password won't work for this account",
+    "amazon": "AWS handed off to Amazon sign-in — email+password won't work for this account",
+}
+
+
+def _classify_signin_outcome(page) -> str:
+    """Best-effort read of what the sign-in page did after submitting the email."""
+    try:
+        url = (page.url or "").lower()
+        if "accounts.google.com" in url or "google.com/o/oauth" in url:
+            return "google"
+        if "amazon.com" in url and ("signin" in url or "ap" in url.split("/")[2:3]):
+            return "amazon"
+
+        text = page_text(page).lower()
+        if any(p in text for p in ("couldn't find", "could not find", "no account found",
+                                   "isn't registered", "not associated")):
+            return "no_account"
+        if any(p in text for p in ("incorrect password", "wrong password",
+                                   "password is incorrect", "invalid password")):
+            return "bad_password"
+        return "ok"
+    except Exception:  # noqa: BLE001
+        return "ok"
+
+
 def attempt_login(page, creds: CredentialBox, notify) -> str:
     """Fill the AWS sign-in form. Returns a short status; never logs secrets."""
     email, password = creds.take()
@@ -372,7 +401,12 @@ def attempt_login(page, creds: CredentialBox, notify) -> str:
         log.info("login step: email")
         page.fill(email_sel, email)
         _click_submit(page)
-        page.wait_for_timeout(3000)
+        page.wait_for_timeout(4000)
+
+        outcome = _classify_signin_outcome(page)
+        if outcome != "ok":
+            log.info("sign-in outcome after email: %s", outcome)
+            return _OUTCOME_MESSAGES.get(outcome, outcome)
 
         password_sel = _find_visible(page, ['input[type="password"]'])
         if password_sel is None:
@@ -416,7 +450,7 @@ def attempt_login(page, creds: CredentialBox, notify) -> str:
                     prompted = True
             page.wait_for_timeout(5000)
 
-        return "timed out waiting for AWS"
+        return "timed out — still on the sign-in page"
     except Exception as exc:  # noqa: BLE001
         log.warning("attempt_login failed: %s", exc)
         return f"failed ({exc.__class__.__name__})"
